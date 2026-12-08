@@ -239,7 +239,8 @@ pub async fn run(core: Shared) {
                 tokio::select! {
                     _ = core.cloud_restart.notified() => { backoff = 10; }
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {
-                        backoff = (backoff * 2).min(300);
+                        // Just woke up: the network is usually back within seconds.
+                        backoff = if core.just_woke() { 10 } else { (backoff * 2).min(300) };
                     }
                 }
             }

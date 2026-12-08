@@ -477,6 +477,7 @@ fn main() {
             tauri::async_runtime::spawn(ble::run(core.clone()));
             tauri::async_runtime::spawn(cloud::run(core.clone()));
             tauri::async_runtime::spawn(change_loop(app.handle().clone()));
+            tauri::async_runtime::spawn(core::wake_watch(core.clone()));
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -14,6 +14,9 @@ const WATCHDOG_MIN_MS: u64 = 3 * 60 * 1000;
 /// Windows (btleplug keeps a small per-adapter allocation alive through its radio
 /// state handler), so an idle app must not rebuild every few minutes forever.
 const WATCHDOG_MAX_MS: u64 = 30 * 60 * 1000;
+/// Right after the computer wakes up the radio is often not ready yet, or the scan
+/// silently doesn't start: retry quickly for a few minutes.
+const WATCHDOG_WAKE_MS: u64 = 30 * 1000;
 
 enum End {
     /// Settings changed or the radio came back: start again right away.
@@ -56,6 +59,7 @@ pub async fn run(core: Shared) {
             Ok(end) => {
                 let heard = last_advert(&core) > heard_before;
                 watchdog_ms = match end {
+                    _ if core.just_woke() && !heard => WATCHDOG_WAKE_MS,
                     End::Watchdog if !heard => (watchdog_ms * 2).min(WATCHDOG_MAX_MS),
                     _ => WATCHDOG_MIN_MS,
                 };
@@ -155,7 +159,7 @@ async fn scan_session(core: &Shared, cached: &mut Option<Adapter>, watchdog_ms: 
 
     // Remember which peripherals are EcoFlow so RSSI updates are cheap to follow.
     let mut ecoflow: HashMap<PeripheralId, ()> = HashMap::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
     let mut quiet_since = now_ms();
     let result = loop {
         tokio::select! {
@@ -164,6 +168,11 @@ async fn scan_session(core: &Shared, cached: &mut Option<Adapter>, watchdog_ms: 
                 // Lets the popup notice devices going away / values getting old.
                 core.mark_changed();
                 if !powered {
+                    // The "radio on" event can be missed (Windows after hibernation):
+                    // ask the adapter directly.
+                    if matches!(central.adapter_state().await, Ok(CentralState::PoweredOn)) {
+                        break Ok(End::Requested);
+                    }
                     continue;
                 }
                 // Some stacks stop scanning silently (e.g. after sleep): when nothing

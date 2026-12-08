@@ -102,9 +102,51 @@ pub struct Core {
     pub ble_restart: Notify,
     pub cloud_restart: Notify,
     pub changed: Notify,
+    /// Wall-clock time the computer last woke from sleep or hibernation (0 = never seen).
+    pub woke_at: std::sync::atomic::AtomicU64,
 }
 
 pub type Shared = Arc<Core>;
+
+/// How long a gap between two wake-ups of `wake_watch` counts as sleep.
+const SLEEP_GAP_MS: u64 = 30 * 1000;
+/// After waking, Bluetooth and the network may take a few seconds to come back.
+const AFTER_WAKE_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+/// For this long after waking, reconnecting is retried quickly.
+pub const AFTER_WAKE_MS: u64 = 5 * 60 * 1000;
+
+/// A process doesn't run while the computer sleeps or hibernates, so a short timer that
+/// fires far too late in wall-clock time means the computer was asleep. That is when
+/// the Bluetooth scan and the cloud connection tend to die without any error, so both
+/// are started again instead of waiting for their watchdogs.
+pub async fn wake_watch(core: Shared) {
+    let mut prev = now_ms();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let now = now_ms();
+        if is_wake(prev, now) {
+            log::info!("woke after {} s", (now - prev) / 1000);
+            core.woke_at.store(now, std::sync::atomic::Ordering::Relaxed);
+            core.mark_changed();
+            tokio::time::sleep(AFTER_WAKE_DELAY).await;
+            core.ble_restart.notify_one();
+            core.cloud_restart.notify_one();
+        }
+        prev = now_ms();
+    }
+}
+
+fn is_wake(prev: u64, now: u64) -> bool {
+    now.saturating_sub(prev) > SLEEP_GAP_MS
+}
+
+impl Core {
+    /// True for a few minutes after the computer woke up.
+    pub fn just_woke(&self) -> bool {
+        let at = self.woke_at.load(std::sync::atomic::Ordering::Relaxed);
+        at != 0 && now_ms().saturating_sub(at) < AFTER_WAKE_MS
+    }
+}
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +270,7 @@ impl Core {
             ble_restart: Notify::new(),
             cloud_restart: Notify::new(),
             changed: Notify::new(),
+            woke_at: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -508,6 +551,19 @@ mod selection_tests {
         see(&c, "R621AAAAAAAAAAAA", -60, Some(78), KEEP_MS + 1000);
         assert_eq!(c.snapshot().soc, None);
         let _ = std::fs::remove_file(&c.settings_path);
+    }
+
+    #[test]
+    fn a_late_timer_means_the_computer_slept() {
+        assert!(!is_wake(1_000, 6_000));
+        assert!(!is_wake(1_000, 1_000 + SLEEP_GAP_MS));
+        assert!(is_wake(1_000, 1_000 + SLEEP_GAP_MS + 1));
+        // Clock set backwards: not a wake.
+        assert!(!is_wake(10_000, 1_000));
+        let c = Core::new(Settings::default(), std::env::temp_dir().join("sb-test.json"));
+        assert!(!c.just_woke());
+        c.woke_at.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        assert!(c.just_woke());
     }
 
     #[test]
