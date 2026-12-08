@@ -60,7 +60,9 @@ pub async fn run(core: Shared) {
                 let heard = last_advert(&core) > heard_before;
                 watchdog_ms = match end {
                     _ if core.just_woke() && !heard => WATCHDOG_WAKE_MS,
-                    End::Watchdog if !heard => (watchdog_ms * 2).min(WATCHDOG_MAX_MS),
+                    // (max: after the quick retries that follow a wake-up, back off from
+                    // the normal period, not from the short one.)
+                    End::Watchdog if !heard => (watchdog_ms * 2).clamp(WATCHDOG_MIN_MS, WATCHDOG_MAX_MS),
                     _ => WATCHDOG_MIN_MS,
                 };
             }
