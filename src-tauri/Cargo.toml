@@ -1,6 +1,6 @@
 [package]
 name = "station-battery"
-version = "1.2.10"
+version = "1.2.11"
 description = "Tray battery monitor for EcoFlow portable power stations"
 edition = "2021"
 publish = false

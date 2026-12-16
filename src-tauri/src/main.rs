@@ -13,7 +13,7 @@ mod tray;
 use crate::core::{now_ms, Core, Shared, Snapshot};
 use crate::settings::Settings;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -29,6 +29,10 @@ struct AppState {
     last_blur_hide: AtomicU64,
     /// What the tray currently shows (look + voltage unit), to skip redundant redraws.
     last_look: Mutex<Option<(tray::TrayLook, &'static str)>>,
+    /// Redraw the tray on the next pass even if its look hasn't changed. A flag rather
+    /// than clearing `last_look`: commands run on the main thread and must never wait
+    /// for a lock held around a tray call, which itself waits for the main thread.
+    force_redraw: AtomicBool,
     menu_lang: Mutex<String>,
     /// Where the visible popup is pinned (set each time it is shown).
     anchor: Mutex<Option<tray::Anchor>>,
@@ -163,7 +167,7 @@ fn save_settings(
         }
     }
     if settings.tray_style != old.tray_style {
-        *state.last_look.lock().unwrap() = None; // force a redraw
+        state.force_redraw.store(true, Ordering::Relaxed);
     }
     core.mark_changed();
     let view = settings_view(&app, core);
@@ -182,7 +186,8 @@ fn set_popup_height(window: WebviewWindow, state: tauri::State<AppState>, height
     // Re-pin to the anchor chosen when the popup was shown. The target position depends
     // only on the anchor and the new height, so repeated or racing calls cannot make
     // the popup drift (a relative "move by the difference" did exactly that).
-    if let Some(anchor) = *state.anchor.lock().unwrap() {
+    let anchor = *state.anchor.lock().unwrap(); // not held across window calls
+    if let Some(anchor) = anchor {
         let (x, y) = anchor.window_pos(new_h as i32);
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     }
@@ -302,11 +307,13 @@ fn apply_tray<R: Runtime>(app: &AppHandle<R>, tray_icon: &TrayIcon<R>, snap: &Sn
     let look = tray::look(snap, settings.low_threshold, tray::tray_px(scale), &settings.tray_style, &settings.tray_digit_size, &settings.tray_lost);
     // The unit sits next to the number on macOS, so a language change redraws it too.
     let unit = if snap.lang == "en" { "V" } else { "B" };
-    let mut last = state.last_look.lock().unwrap();
     let drawn = (look, unit);
-    if last.as_ref() != Some(&drawn) {
+    let force = state.force_redraw.swap(false, Ordering::Relaxed);
+    // The lock is only held for the comparison, never across a tray call.
+    let stale = state.last_look.lock().unwrap().as_ref() != Some(&drawn);
+    if force || stale {
         let (look, unit) = &drawn;
-        if cfg!(target_os = "macos") {
+        let set = if cfg!(target_os = "macos") {
             // The number is part of the image (like the system battery item); a separate
             // title would use the large menu bar font.
             let icon = match look.kind {
@@ -315,22 +322,30 @@ fn apply_tray<R: Runtime>(app: &AppHandle<R>, tray_icon: &TrayIcon<R>, snap: &Sn
             };
             // Last level kept while there is no connection: greyed out.
             let icon = if look.tone == tray::Tone::Dim && look.fill.is_some() { tray::faded(icon, 0.45) } else { icon };
-            let _ = tray_icon.set_icon(Some(icon));
-            let _ = tray_icon.set_icon_as_template(true);
+            tray_icon.set_icon(Some(icon)).and_then(|_| tray_icon.set_icon_as_template(true))
         } else if settings.tray_style == "battery" && look.kind == tray::Kind::Percent {
-            let _ = tray_icon.set_icon(Some(tray::render_battery_color(look)));
+            tray_icon.set_icon(Some(tray::render_battery_color(look)))
         } else {
-            let _ = tray_icon.set_icon(Some(tray::render_number(look)));
+            tray_icon.set_icon(Some(tray::render_number(look)))
+        };
+        // The shell can refuse the update (Windows: Explorer busy right after waking
+        // from sleep or hibernation). Then nothing is remembered, so the next pass
+        // (within 5 s) tries again instead of leaving the old level on screen.
+        match set {
+            Ok(()) => *state.last_look.lock().unwrap() = Some(drawn),
+            Err(e) => {
+                log::warn!("tray icon: {e}");
+                *state.last_look.lock().unwrap() = None;
+            }
         }
-        *last = Some(drawn);
     }
     let _ = tray_icon.set_tooltip(Some(tray::tooltip(snap, &snap.lang)));
 
-    let mut menu_lang = state.menu_lang.lock().unwrap();
-    if *menu_lang != snap.lang {
+    let lang_changed = *state.menu_lang.lock().unwrap() != snap.lang;
+    if lang_changed {
         if let Ok(menu) = build_menu(app, &snap.lang) {
             let _ = tray_icon.set_menu(Some(menu));
-            *menu_lang = snap.lang.clone();
+            *state.menu_lang.lock().unwrap() = snap.lang.clone();
         }
     }
 }
@@ -341,6 +356,10 @@ async fn change_loop(app: AppHandle) {
     // Often enough that a lost connection shows up in the tray within seconds of the
     // 45 s timeout; cheap, since the tray is only redrawn when its look changes.
     let mut periodic = tokio::time::interval(Duration::from_secs(5));
+    // The tray is also redrawn now and then even if nothing changed, and right after
+    // waking up: the shell may have silently kept an old image.
+    let mut refresh = tokio::time::interval(Duration::from_secs(5 * 60));
+    let mut woke_seen = 0u64;
     loop {
         tokio::select! {
             _ = core.changed.notified() => {
@@ -348,6 +367,14 @@ async fn change_loop(app: AppHandle) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             _ = periodic.tick() => {}
+            _ = refresh.tick() => {
+                app.state::<AppState>().force_redraw.store(true, Ordering::Relaxed);
+            }
+        }
+        let woke = core.woke_at.load(Ordering::Relaxed);
+        if woke != woke_seen {
+            woke_seen = woke;
+            app.state::<AppState>().force_redraw.store(true, Ordering::Relaxed);
         }
         let snap = core.snapshot();
         if let Some(tray_icon) = app.tray_by_id(TRAY_ID) {
@@ -408,6 +435,7 @@ fn main() {
                 core: core.clone(),
                 last_blur_hide: AtomicU64::new(0),
                 last_look: Mutex::new(None),
+                force_redraw: AtomicBool::new(false),
                 menu_lang: Mutex::new(lang.clone()),
                 anchor: Mutex::new(None),
                 popup_height: Mutex::new(236.0),
